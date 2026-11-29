@@ -24,13 +24,6 @@ jobs:
     permissions:
       contents: write
     env:
-      DOUYIN_COOKIE: ${{ secrets.DOUYIN_COOKIE }}
-      DOUYIN_CONFIG: ${{ secrets.DOUYIN_CONFIG }}
-      DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
-      DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
-      WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
-      WEBHOOK_HEADERS: ${{ secrets.WEBHOOK_HEADERS }}
-      WEBHOOK_TEMPLATE: ${{ secrets.WEBHOOK_TEMPLATE }}
       HEADLESS: "true"
       TZ: "Asia/Shanghai"
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -71,7 +64,9 @@ jobs:
 
       - name: Write protected configuration
         shell: bash
-        run: printf '%s' "$DOUYIN_CONFIG" > config.json
+        env:
+          DOUYIN_CONFIG: ${{ secrets.DOUYIN_CONFIG }}
+        run: umask 077 && printf '%s' "$DOUYIN_CONFIG" > config.json
 
       - name: Write multi-account configuration
         shell: bash
@@ -150,13 +145,13 @@ jobs:
           import json
           import os
 
-          SENSITIVE_KEYS = {"address", "id", "password", "publicKey", "serverName", "shortId", "spiderX", "host"}
+          SENSITIVE_KEYS = {"address", "id", "password", "publickey", "servername", "shortid", "spiderx", "host"}
           SAFE_LITERALS = {"127.0.0.1", "localhost", "::1", "0.0.0.0", "none", "chrome", "tcp", "tls", "reality"}
 
           def walk(node):
               if isinstance(node, dict):
                   for k, v in node.items():
-                      if k in SENSITIVE_KEYS and isinstance(v, (str, int)):
+                      if isinstance(k, str) and k.lower() in SENSITIVE_KEYS and isinstance(v, (str, int)):
                           s = str(v).strip()
                           if len(s) >= 4 and s not in SAFE_LITERALS:
                               print(f"::add-mask::{s}")
@@ -235,6 +230,7 @@ jobs:
           import logging
           import random
           import re
+          import weakref
           from datetime import datetime
           from pathlib import Path
 
@@ -242,6 +238,11 @@ jobs:
               from zoneinfo import ZoneInfo
           except ImportError:
               ZoneInfo = None
+
+          # Stage 1 (P1 #1): Explicitly ensure repository root is on sys.path during site.main() startup
+          _cwd = os.getcwd()
+          if os.path.isfile(os.path.join(_cwd, "app", "__init__.py")) and _cwd not in sys.path:
+              sys.path.insert(0, _cwd)
 
           _CLEAN_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
           _MAX_QUOTE_LEN = 200
@@ -295,19 +296,29 @@ jobs:
           _DYNAMIC_MESSAGES = set()
           _CACHED_POOL = None
 
+          # External per-Metrics-instance state (avoids polluting dataclass __dict__ / Metrics.load)
+          _METRICS_STATE = {}
+          _CURRENT_METRICS_ID = None
+          _SEND_DEPTH = 0
+
           def _install_playwright_proxy_hook():
-              proxy_url = os.environ.get("LOCAL_XRAY_PROXY", "socks5://127.0.0.1:10808").strip()
+              raw_env_proxy = os.environ.get("LOCAL_XRAY_PROXY", "").strip()
+              proxy_url = raw_env_proxy or "socks5://127.0.0.1:10808"
               try:
                   import playwright._impl._browser_type as _bt
                   import playwright._impl._browser as _br
-                  import playwright._impl._browser_context as _bc
-              except ImportError:
+              except ImportError as exc:
+                  if raw_env_proxy:
+                      sys.stderr.write(
+                          f"FATAL [ProxyHook]: Playwright internal module missing ({exc}) while LOCAL_XRAY_PROXY is active; aborting to prevent direct IP leak\n"
+                      )
+                      sys.stderr.flush()
+                      raise SystemExit(1) from exc
                   return
 
               _orig_launch = _bt.BrowserType.launch
               _orig_launch_persistent = _bt.BrowserType.launch_persistent_context
               _orig_new_context = _br.Browser.new_context
-              _orig_new_page = _bc.BrowserContext.new_page
 
               async def _patched_launch(self, *args, **kwargs):
                   if proxy_url and not kwargs.get("proxy"):
@@ -342,21 +353,9 @@ jobs:
                       kwargs["userAgent"] = _CLEAN_UA
                   return await _orig_new_context(self, *args, **kwargs)
 
-              async def _patched_new_page(self, *args, **kwargs):
-                  page = await _orig_new_page(self, *args, **kwargs)
-                  try:
-                      from playwright.async_api._generated import Page as AsyncPage
-                      await AsyncPage(page).add_init_script(
-                          "Object.defineProperty(navigator, 'webdriver', {get: () => false});"
-                      )
-                  except Exception:
-                      pass
-                  return page
-
               _bt.BrowserType.launch = _patched_launch
               _bt.BrowserType.launch_persistent_context = _patched_launch_persistent
               _br.Browser.new_context = _patched_new_context
-              _bc.BrowserContext.new_page = _patched_new_page
 
               try:
                   import app.browser as _app_browser
@@ -406,9 +405,15 @@ jobs:
                                   changed = True
               return text
 
+          def _strip_zw(s):
+              if not s:
+                  return ""
+              return re.sub(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]+", "", s)
+
           def _clean_text(s):
               if not s:
                   return ""
+              s = _strip_zw(s)
               s = re.sub(r"\s+", " ", s).strip()
               quote_pairs = (("\u201c", "\u201d"), ('"', '"'), ("\u300c", "\u300d"), ("\u300e", "\u300f"))
               return _strip_paired(s, quote_pairs)
@@ -418,8 +423,8 @@ jobs:
               return re.sub(r"[。！!?？；;.,，、“”\"'「」『』\s]+", "", s)
 
           def _format_author(who, frm):
-              who = (who or "").strip()
-              frm = (frm or "").strip()
+              who = _strip_zw(who or "").strip()
+              frm = _strip_zw(frm or "").strip()
               if who in _AUTHOR_PLACEHOLDERS:
                   who = ""
               if frm in _AUTHOR_PLACEHOLDERS:
@@ -524,7 +529,7 @@ jobs:
                       if u:
                           sent_uuids.add(u)
                       if t:
-                          b = _normalize_body(t.split(" —— ")[0])
+                          b = _normalize_body(t.rsplit(" —— ", 1)[0])
                           if len(b) >= 4:
                               sent_bodies.add(b)
               return sent_uuids, sent_bodies
@@ -563,11 +568,11 @@ jobs:
                           continue
                       seen_body.add(bkey)
                       compact_pool.append({
-                          "u": x.get("uuid") or "",
-                          "h": x.get("hitokoto") or "",
-                          "w": x.get("from_who") or "",
-                          "f": x.get("from") or "",
-                          "t": x.get("type") or "",
+                          "u": _strip_zw(x.get("uuid") or "").strip(),
+                          "h": _strip_zw(x.get("hitokoto") or "").strip(),
+                          "w": _strip_zw(x.get("from_who") or "").strip(),
+                          "f": _strip_zw(x.get("from") or "").strip(),
+                          "t": (x.get("type") or "").strip(),
                       })
                   if compact_pool:
                       new_json = json.dumps(compact_pool, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -736,88 +741,6 @@ jobs:
               print(f"[QuoteFetcher] CuratedFallback -> {fb}", flush=True)
               return fb, None, None
 
-          def _install_app_patches():
-              # 1. Patch app.errors.classify_error: fix substring shadowing so slow DOM renders trigger retry
-              try:
-                  import app.errors as _errors
-                  from app.browser import SearchBoxNotReadyError
-                  _orig_classify = _errors.classify_error
-
-                  def _patched_classify_error(exc):
-                      if isinstance(exc, SearchBoxNotReadyError):
-                          return _errors.ErrorCategory.TRANSIENT
-                      msg = str(exc).lower()
-                      if any(k in msg for k in ("找不到页面元素", "找不到图片上传控件", "找不到原生表情", "无法确认", "element not found", "timeout", "locator", "selector")):
-                          return _errors.ErrorCategory.TRANSIENT
-                      return _orig_classify(exc)
-
-                  _errors.classify_error = _patched_classify_error
-                  try:
-                      import app.main as _main
-                      _main.classify_error = _patched_classify_error
-                  except ImportError:
-                      pass
-              except ImportError:
-                  pass
-
-              # 2. Patch DouyinChat._open_target_once: poll search results up to 5.0s instead of fixed 1.5s blind sleep
-              try:
-                  import app.douyin as _douyin
-                  from app.selectors import SEARCH_INPUTS
-
-                  async def _patched_open_target_once(self, name):
-                      search = await _douyin.first_visible(self.page, SEARCH_INPUTS, self.timeout_ms)
-                      await search.click()
-                      await search.fill("")
-                      await search.fill(name)
-                      await self.page.wait_for_timeout(600)
-                      result = None
-                      for _ in range(11):
-                          result = await self._search_result(name)
-                          if result is not None:
-                              break
-                          await self.page.wait_for_timeout(400)
-                      if result is None:
-                          raise _douyin.PageOperationError("搜索不到目标好友")
-                      await result.click(force=True)
-                      await self._confirm_opened(name)
-
-                  _douyin.DouyinChat._open_target_once = _patched_open_target_once
-              except ImportError:
-                  pass
-
-              # 3. Patch Metrics: compute true mean message send duration & track failed_messages
-              try:
-                  import app.metrics as _metrics
-                  _orig_rec_time = _metrics.Metrics.record_message_time
-                  _orig_rec_fail = _metrics.Metrics.record_target_failure
-                  _orig_finalize = _metrics.Metrics.finalize
-
-                  def _patched_rec_time(self, duration_seconds):
-                      times = getattr(self, "_real_msg_times", None)
-                      if times is None:
-                          times = []
-                          setattr(self, "_real_msg_times", times)
-                      times.append(duration_seconds)
-                      _orig_rec_time(self, duration_seconds)
-
-                  def _patched_rec_fail(self, error_type, sent_count=0):
-                      _orig_rec_fail(self, error_type, sent_count)
-                      if error_type not in ("AuthenticationError", "RiskControlError", "SearchBoxNotReadyError"):
-                          self.failed_messages += 1
-
-                  def _patched_finalize(self):
-                      _orig_finalize(self)
-                      times = getattr(self, "_real_msg_times", None)
-                      if times:
-                          self.average_message_time_seconds = sum(times) / len(times)
-
-                  _metrics.Metrics.record_message_time = _patched_rec_time
-                  _metrics.Metrics.record_target_failure = _patched_rec_fail
-                  _metrics.Metrics.finalize = _patched_finalize
-              except ImportError:
-                  pass
-
           def _install_humanized_sender_hook():
               try:
                   import app.sender as _sender
@@ -829,26 +752,35 @@ jobs:
               _logger = logging.getLogger("douyin_sender")
 
               async def _patched_send_message(page, chat, message, stickers):
-                  if message.type == "text" and message.content:
-                      val = message.content
-                      v_stripped = val.strip()
-                      trigger_pattern = re.compile(r"\[(?:API|\u4e00\u8a00|\u91d1\u53e5|\u6bcf\u65e5\u4e00\u53e5)\]|\bAPI\b|\u4e00\u8a00|\u91d1\u53e5|\u6bcf\u65e5\u4e00\u53e5")
-                      exact_matches = ("\u4e00\u8a00", "\u91d1\u53e5", "\u6bcf\u65e5\u4e00\u53e5", "API", "api", "[\u4e00\u8a00]", "[\u91d1\u53e5]", "[\u6bcf\u65e5\u4e00\u53e5]", "[API]")
-                      if v_stripped in exact_matches or trigger_pattern.search(val):
-                          q, chosen_uuid, raw_quote_text = _fetch_quote()
-                          q = _clean_text(q)
-                          if v_stripped in exact_matches:
-                              val = q
-                          else:
-                              val = _clean_text(trigger_pattern.sub(lambda _: q, val, count=1))
-                          if len(val) > _MAX_QUOTE_LEN:
-                              val = _clean_text(val[:_MAX_QUOTE_LEN])
-                          _DYNAMIC_MESSAGES.add(val)
-                          if chosen_uuid:
-                              _PENDING_QUOTES[val] = (chosen_uuid, raw_quote_text or val)
-                          message = type(message)(type="text", content=val)
-                          _logger.info("[HumanizeHook] Dynamic quote: %s", val)
-                  return await _orig_send_message(page, chat, message, stickers)
+                  global _SEND_DEPTH
+                  _SEND_DEPTH += 1
+                  try:
+                      if message.type == "text" and message.content:
+                          val = message.content
+                          v_stripped = val.strip()
+                          trigger_pattern = re.compile(r"\[(?:API|\u4e00\u8a00|\u91d1\u53e5|\u6bcf\u65e5\u4e00\u53e5)\]")
+                          exact_matches = ("\u4e00\u8a00", "\u91d1\u53e5", "\u6bcf\u65e5\u4e00\u53e5", "API", "api", "[\u4e00\u8a00]", "[\u91d1\u53e5]", "[\u6bcf\u65e5\u4e00\u53e5]", "[API]")
+                          if v_stripped in exact_matches or trigger_pattern.search(val):
+                              q, chosen_uuid, raw_quote_text = _fetch_quote()
+                              q = _clean_text(q)
+                              if v_stripped in exact_matches:
+                                  val = q
+                              else:
+                                  val = _clean_text(trigger_pattern.sub(lambda _: q, val, count=1))
+                              if len(val) > _MAX_QUOTE_LEN:
+                                  val = _clean_text(val[:_MAX_QUOTE_LEN])
+                              _DYNAMIC_MESSAGES.add(val)
+                              if chosen_uuid:
+                                  _PENDING_QUOTES[val] = (chosen_uuid, raw_quote_text or val)
+                              message = type(message)(type="text", content=val)
+                              _logger.info("[HumanizeHook] Dynamic quote: %s", val)
+                      return await _orig_send_message(page, chat, message, stickers)
+                  except Exception:
+                      if _SEND_DEPTH == 1 and _CURRENT_METRICS_ID in _METRICS_STATE:
+                          _METRICS_STATE[_CURRENT_METRICS_ID]["failed_msgs"] += 1
+                      raise
+                  finally:
+                      _SEND_DEPTH -= 1
 
               async def _patched_send_text(chat, content):
                   is_dyn = content in _DYNAMIC_MESSAGES
@@ -923,7 +855,7 @@ jobs:
                               latest = page.locator(_sender.LATEST_OUTGOING_MESSAGE).first
                               for _ in range(4):
                                   await page.wait_for_timeout(300)
-                                  if await _sender._marker_visible(latest, _sender.SEND_PENDING_MARKERS) or not await _sender._marker_visible(latest, _sender.SEND_FAILURE_MARKERS):
+                                  if not await _sender._marker_visible(latest, _sender.SEND_FAILURE_MARKERS):
                                       break
                               await _sender._await_send_terminal_state(page, latest, "\u6587\u5b57")
                               print("[HumanizeHook] Retry click succeeded!", flush=True)
@@ -934,14 +866,107 @@ jobs:
 
               _sender.send_message = _patched_send_message
               _sender.send_text = _patched_send_text
+              if "app.main" in sys.modules:
+                  sys.modules["app.main"].send_message = _patched_send_message
               print("[HumanizeHook] Mounted humanized sender hook successfully", flush=True)
 
+          def _install_app_patches():
+              # 1. Patch app.errors.classify_error: preserve AUTH/RATE_LIMIT/ConfigError priority, then retry slow DOM renders
+              try:
+                  import app.errors as _errors
+                  from app.browser import AuthenticationError, RiskControlError, SearchBoxNotReadyError
+                  from app.config import ConfigError
+                  _orig_classify = _errors.classify_error
+
+                  def _patched_classify_error(exc):
+                      if isinstance(exc, (AuthenticationError, RiskControlError, ConfigError)):
+                          return _orig_classify(exc)
+                      if isinstance(exc, SearchBoxNotReadyError):
+                          return _errors.ErrorCategory.TRANSIENT
+                      msg = str(exc).lower()
+                      if any(k in msg for k in ("验证", "安全", "captcha", "风控", "限制", "frequency", "too many")):
+                          return _errors.ErrorCategory.RATE_LIMIT
+                      if any(k in msg for k in ("找不到页面元素", "找不到图片上传控件", "找不到原生表情", "无法确认", "element not found", "timeout", "locator", "selector")):
+                          return _errors.ErrorCategory.TRANSIENT
+                      return _orig_classify(exc)
+
+                  _errors.classify_error = _patched_classify_error
+                  try:
+                      import app.main as _main
+                      _main.classify_error = _patched_classify_error
+                  except ImportError:
+                      pass
+              except ImportError:
+                  pass
+
+              # 2. Patch DouyinChat._open_target_once: poll search results up to 5.0s instead of fixed 1.5s blind sleep
+              try:
+                  import app.douyin as _douyin
+                  from app.selectors import SEARCH_INPUTS
+
+                  async def _patched_open_target_once(self, name):
+                      search = await _douyin.first_visible(self.page, SEARCH_INPUTS, self.timeout_ms)
+                      await search.click()
+                      await search.fill("")
+                      await search.fill(name)
+                      await self.page.wait_for_timeout(600)
+                      result = None
+                      for _ in range(11):
+                          result = await self._search_result(name)
+                          if result is not None:
+                              break
+                          await self.page.wait_for_timeout(400)
+                      if result is None:
+                          raise _douyin.PageOperationError("搜索不到目标好友")
+                      await result.click(force=True)
+                      await self._confirm_opened(name)
+
+                  _douyin.DouyinChat._open_target_once = _patched_open_target_once
+              except ImportError:
+                  pass
+
+              # 3. Patch Metrics via external _METRICS_STATE (keeps dataclass vars(self) & Metrics.load clean)
+              try:
+                  import app.metrics as _metrics
+                  _orig_post_init = _metrics.Metrics.__post_init__
+                  _orig_rec_time = _metrics.Metrics.record_message_time
+                  _orig_finalize = _metrics.Metrics.finalize
+
+                  def _patched_post_init(self):
+                      global _CURRENT_METRICS_ID
+                      _orig_post_init(self)
+                      mid = id(self)
+                      _METRICS_STATE[mid] = {"times": [], "failed_msgs": 0}
+                      weakref.finalize(self, _METRICS_STATE.pop, mid, None)
+                      if not self.finished_at:
+                          _CURRENT_METRICS_ID = mid
+
+                  def _patched_rec_time(self, duration_seconds):
+                      st = _METRICS_STATE.setdefault(id(self), {"times": [], "failed_msgs": 0})
+                      st["times"].append(duration_seconds)
+                      _orig_rec_time(self, duration_seconds)
+
+                  def _patched_finalize(self):
+                      st = _METRICS_STATE.get(id(self))
+                      if st and st["failed_msgs"] > self.failed_messages:
+                          self.failed_messages = st["failed_msgs"]
+                      _orig_finalize(self)
+                      if st and st["times"]:
+                          self.average_message_time_seconds = sum(st["times"]) / len(st["times"])
+
+                  _metrics.Metrics.__post_init__ = _patched_post_init
+                  _metrics.Metrics.record_message_time = _patched_rec_time
+                  _metrics.Metrics.finalize = _patched_finalize
+              except ImportError:
+                  pass
+
+          # Stage 1 (P0): MUST mount humanized sender hook BEFORE _install_app_patches imports app.main!
           _install_playwright_proxy_hook()
-          _install_app_patches()
           _install_humanized_sender_hook()
+          _install_app_patches()
           EOF
 
-          echo "PYTHONPATH=${HOOK_DIR}:${PYTHONPATH}" >> "$GITHUB_ENV"
+          echo "PYTHONPATH=${HOOK_DIR}${PYTHONPATH:+:${PYTHONPATH}}" >> "$GITHUB_ENV"
           echo "LOCAL_XRAY_PROXY=socks5://127.0.0.1:10808" >> "$GITHUB_ENV"
 
           SITE_PKG=$(python -c "import site; print(site.getsitepackages()[0])" 2>/dev/null || true)
@@ -962,6 +987,12 @@ jobs:
       - name: Run
         shell: bash
         env:
+          DOUYIN_COOKIE: ${{ secrets.DOUYIN_COOKIE }}
+          DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
+          DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          WEBHOOK_HEADERS: ${{ secrets.WEBHOOK_HEADERS }}
+          WEBHOOK_TEMPLATE: ${{ secrets.WEBHOOK_TEMPLATE }}
           EVENT_NAME: ${{ github.event_name }}
           IS_DRY_RUN: ${{ inputs.dry_run }}
         run: |
@@ -1007,7 +1038,8 @@ jobs:
           out_dir = Path("/tmp/quote_state_out")
 
           def _norm_body(txt):
-              t = re.sub(r"\s+", " ", (txt or "").split(" —— ")[0]).strip()
+              s = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]+", "", txt or "")
+              t = re.sub(r"\s+", " ", s.rsplit(" —— ", 1)[0]).strip()
               return re.sub(r"[。！!?？；;.,，、“”\"'「」『』\s]+", "", t)
 
           sent_path = state_dir / "sent.json"
@@ -1062,23 +1094,28 @@ jobs:
           git -C "$STATE_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           PUSH_OK=0
+          HAS_UNPUSHED=0
           for ATTEMPT in 1 2 3; do
             python -I -S /tmp/merge_quote_state.py
-            if [ -z "$(git -C "$STATE_DIR" status --porcelain)" ]; then
+            if [ -n "$(git -C "$STATE_DIR" status --porcelain)" ]; then
+              git -C "$STATE_DIR" add sent.json pool_cache.json.gz 2>/dev/null || git -C "$STATE_DIR" add -A
+              git -C "$STATE_DIR" commit -q -m "chore(quote-state): record sent quotes (${BJT_DATE})"
+              HAS_UNPUSHED=1
+            elif [ "$HAS_UNPUSHED" -eq 0 ]; then
               echo "quote-state 无实际文件变化，跳过推送"
               PUSH_OK=1
               break
             fi
-            git -C "$STATE_DIR" add sent.json pool_cache.json.gz 2>/dev/null || git -C "$STATE_DIR" add -A
-            git -C "$STATE_DIR" commit -q -m "chore(quote-state): record sent quotes (${BJT_DATE})"
             if git -C "$STATE_DIR" push -q "$REMOTE_URL" HEAD:quote-state; then
               echo "quote-state 已安全同步至远端分支！"
+              HAS_UNPUSHED=0
               PUSH_OK=1
               break
             fi
             echo "第 ${ATTEMPT} 次推送冲突或网络抖动，重新拉取远端最新状态合并重试..."
             if git -C "$STATE_DIR" fetch --depth=1 "$REMOTE_URL" quote-state 2>/dev/null; then
               git -C "$STATE_DIR" checkout -f -q -B quote-state FETCH_HEAD
+              HAS_UNPUSHED=0
             fi
             sleep 2
           done
@@ -1098,7 +1135,7 @@ jobs:
           find artifacts -type d -name traces -exec rm -rf {} + 2>/dev/null || true
 
           # 2. 检查是否有需要加密上传的诊断文件
-          if [ ! -d "artifacts" ] || [ -z "$(ls -A artifacts 2>/dev/null)" ]; then
+          if [ ! -d "artifacts" ] || [ -z "$(find artifacts -type f ! -name '.gitkeep' 2>/dev/null)" ]; then
             echo "无诊断文件生成，跳过加密打包"
             exit 0
           fi
