@@ -26,18 +26,17 @@ jobs:
     permissions:
       contents: read
     env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
       NODE_OPTIONS: "--no-deprecation"
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
           cache: "pip"
       - run: pip install pyyaml -r requirements.txt
-      - name: Validate workflow YAML, secret isolation, and live hook bindings
+      - name: Validate workflow YAML, secret isolation, Node 24 actions, and live hook bindings
         run: |
           python -W error::SyntaxWarning - <<'PY'
           import ast
@@ -50,11 +49,20 @@ jobs:
           from pathlib import Path
           import yaml
 
+          OLD_NODE20_SHAS = (
+              "11bd71901bbe5b1630ceea73d27597364c9af683",
+              "42375524e23c412d93fb67b49958b491fce71c38",
+              "d4323d4df104b026a6aa633fdb11d772146be0bf",
+              "4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1",
+          )
           for wf in Path(".github/workflows").glob("*.yml"):
               raw = wf.read_text(encoding="utf-8")
               bad = [ord(c) for c in raw if ord(c) < 32 and c not in ("\n", "\t", "\r")]
               assert not bad, f"{wf} contains control chars: {bad}"
               yaml.safe_load(raw)
+              if wf.name in ("send.yml", "test.yml", "keepalive.yml"):
+                  for old_sha in OLD_NODE20_SHAS:
+                      assert f"@{old_sha}" not in raw, f"{wf.name} still references deprecated Node 20 SHA {old_sha}"
 
           send_yml = yaml.safe_load(Path(".github/workflows/send.yml").read_text(encoding="utf-8"))
           assert send_yml["permissions"] == {}
@@ -74,6 +82,7 @@ jobs:
           ast.parse(sc_src)
           assert "xygeng" not in sc_src and "SweetNothings" not in sc_src
           assert "Object.defineProperty(navigator, 'webdriver'" not in sc_src
+          assert "asyncio.to_thread(_fetch_quote)" in sc_src
 
           persist = next(s for s in steps if "Persist quote-state" in str(s.get("name")))["run"]
           assert "HAS_UNPUSHED=1" in persist
@@ -104,20 +113,45 @@ jobs:
                   env_ok["PYTHONPATH"] = str(td_path)  # Intentionally NO trailing colon!
                   env_ok["LOCAL_XRAY_PROXY"] = "socks5://127.0.0.1:10808"
                   verify_code = textwrap.dedent("""
+                      import asyncio
                       from pathlib import Path
                       import tempfile
+                      import types
+                      from unittest import mock
                       import sitecustomize as sc
                       import app.main
                       import app.sender
                       import app.errors
                       import app.metrics
+                      import app.notifier
                       from app.browser import AuthenticationError, RiskControlError, SearchBoxNotReadyError
-                      from app.douyin import PageOperationError
+                      from app.douyin import DouyinChat, PageOperationError
                       from app.config import ConfigError
+                      from app.models import TargetResult
 
                       assert app.main.send_message is app.sender.send_message, "P0 regression: app.main.send_message is unpatched!"
                       assert app.sender.send_message.__name__ == "_patched_send_message"
                       assert app.sender.send_text.__name__ == "_patched_send_text"
+                      assert app.main.send_dingtalk_notification is app.notifier.send_dingtalk_notification
+                      assert app.main.send_webhook_notification is app.notifier.send_webhook_notification
+                      assert DouyinChat._chat_open_error.__name__ == "_patched_chat_open_error"
+
+                      # Dynamic Windows UA version extraction check
+                      sc._RESOLVED_CLEAN_UA = None
+                      fake_br = types.SimpleNamespace(version="143.0.7499.4")
+                      ua = sc._get_clean_ua(browser_obj=fake_br)
+                      assert "Windows NT 10.0; Win64; x64" in ua and "Chrome/143.0.0.0" in ua, ua
+
+                      # Notifier redaction check
+                      captured = {}
+                      def _fake_post_webhook(url, payload, headers):
+                          captured["payload"] = payload
+                      res_list = [TargetResult(target="张三真名", status="failed", sent=0, error="定位 张三真名 超时", target_alias="好友01")]
+                      with mock.patch("app.notifier._post_json_webhook", side_effect=_fake_post_webhook):
+                          asyncio.run(app.main.send_webhook_notification("https://example.com/hook", "daily", False, res_list, []))
+                      dumped = str(captured["payload"])
+                      assert "张三真名" not in dumped and "好友01" in dumped, dumped
+
                       assert sc._MAX_QUOTE_LEN == 200
                       assert sc._clean_text("测试\\u200b句子\\ufeff") == "测试句子"
                       assert sc._format_author("爱因斯坦", "佚名") == "爱因斯坦"
@@ -156,9 +190,10 @@ jobs:
                   mod = importlib.util.module_from_spec(spec)
                   spec.loader.exec_module(mod)
                   assert mod._MAX_QUOTE_LEN == 200
+                  assert mod._build_windows_ua("Chromium 143.0.7499.4").endswith("Chrome/143.0.0.0 Safari/537.36")
                   assert mod._clean_text("测试\u200b句子\ufeff") == "测试句子"
 
-          print("Workflow YAML, secret isolation & live hook bindings verified!")
+          print("Workflow YAML, Node 24 actions, secret isolation & live hook bindings verified!")
           PY
 
   test:
@@ -167,10 +202,9 @@ jobs:
     permissions:
       contents: read
     env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
       NODE_OPTIONS: "--no-deprecation"
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -196,7 +230,7 @@ jobs:
               echo "run_pytest=false" >> "$GITHUB_OUTPUT"
             fi
           fi
-      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: steps.changes.outputs.run_pytest == 'true'
         with:
           python-version: "3.11"

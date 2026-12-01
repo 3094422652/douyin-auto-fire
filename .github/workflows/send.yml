@@ -26,16 +26,15 @@ jobs:
     env:
       HEADLESS: "true"
       TZ: "Asia/Shanghai"
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
       NODE_OPTIONS: "--no-deprecation"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
           cache: "pip"
@@ -45,7 +44,7 @@ jobs:
 
       - name: Cache Playwright browsers
         id: playwright-cache
-        uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: ${{ runner.os }}-playwright-${{ hashFiles('requirements.txt') }}
@@ -230,6 +229,7 @@ jobs:
           import logging
           import random
           import re
+          import subprocess
           import weakref
           from datetime import datetime
           from pathlib import Path
@@ -239,12 +239,37 @@ jobs:
           except ImportError:
               ZoneInfo = None
 
-          # Stage 1 (P1 #1): Explicitly ensure repository root is on sys.path during site.main() startup
+          # Stage 1: Explicitly ensure repository root is on sys.path during site.main() startup
           _cwd = os.getcwd()
           if os.path.isfile(os.path.join(_cwd, "app", "__init__.py")) and _cwd not in sys.path:
               sys.path.insert(0, _cwd)
 
-          _CLEAN_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          _FALLBACK_CHROME_MAJOR = "131"
+          _RESOLVED_CLEAN_UA = None
+
+          def _build_windows_ua(version_text=""):
+              m = re.search(r"(\d{2,3})\.\d+", str(version_text or ""))
+              major = m.group(1) if m else _FALLBACK_CHROME_MAJOR
+              return f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+
+          def _get_clean_ua(browser_type=None, browser_obj=None):
+              global _RESOLVED_CLEAN_UA
+              if _RESOLVED_CLEAN_UA:
+                  return _RESOLVED_CLEAN_UA
+              ver = getattr(browser_obj, "version", "") or ""
+              if not ver and browser_type is not None:
+                  exe = getattr(browser_type, "executable_path", None)
+                  if isinstance(exe, str) and exe and os.path.isfile(exe):
+                      try:
+                          ver = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=3).stdout
+                      except Exception:
+                          ver = ""
+              if re.search(r"(\d{2,3})\.\d+", str(ver)):
+                  _RESOLVED_CLEAN_UA = _build_windows_ua(ver)
+                  return _RESOLVED_CLEAN_UA
+              return _build_windows_ua("")
+
+          _CLEAN_UA = _build_windows_ua("")
           _MAX_QUOTE_LEN = 200
 
           _SOURCE_BLACKLIST = (
@@ -324,12 +349,15 @@ jobs:
                   if proxy_url and not kwargs.get("proxy"):
                       kwargs["proxy"] = {"server": proxy_url}
                       print(f"[ProxyHook] BrowserType.launch -> {proxy_url}", flush=True)
+                  ua = _get_clean_ua(browser_type=self)
                   kwargs["args"] = list(kwargs.get("args") or [])
                   if "--disable-blink-features=AutomationControlled" not in kwargs["args"]:
                       kwargs["args"].append("--disable-blink-features=AutomationControlled")
                   if not any(a.startswith("--user-agent=") for a in kwargs["args"]):
-                      kwargs["args"].append(f"--user-agent={_CLEAN_UA}")
-                  return await _orig_launch(self, *args, **kwargs)
+                      kwargs["args"].append(f"--user-agent={ua}")
+                  browser = await _orig_launch(self, *args, **kwargs)
+                  _get_clean_ua(browser_obj=browser)
+                  return browser
 
               async def _patched_launch_persistent(self, *args, **kwargs):
                   if proxy_url and not kwargs.get("proxy"):
@@ -338,8 +366,9 @@ jobs:
                   if not kwargs.get("timezoneId"):
                       kwargs["timezoneId"] = "Asia/Shanghai"
                       print("[ProxyHook] Injected timezone_id -> Asia/Shanghai", flush=True)
+                  ua = _get_clean_ua(browser_type=self)
                   if not kwargs.get("userAgent"):
-                      kwargs["userAgent"] = _CLEAN_UA
+                      kwargs["userAgent"] = ua
                   kwargs["args"] = list(kwargs.get("args") or [])
                   if "--disable-blink-features=AutomationControlled" not in kwargs["args"]:
                       kwargs["args"].append("--disable-blink-features=AutomationControlled")
@@ -349,8 +378,12 @@ jobs:
                   if not kwargs.get("timezoneId"):
                       kwargs["timezoneId"] = "Asia/Shanghai"
                       print("[ProxyHook] Injected timezone_id -> Asia/Shanghai", flush=True)
+                  ua = _get_clean_ua(browser_obj=self)
                   if not kwargs.get("userAgent"):
-                      kwargs["userAgent"] = _CLEAN_UA
+                      kwargs["userAgent"] = ua
+                      m_ver = re.search(r"Chrome/(\d+\.\d+\.\d+\.\d+)", ua)
+                      if m_ver:
+                          print(f"[ProxyHook] Synced Windows UA -> Chrome/{m_ver.group(1)}", flush=True)
                   return await _orig_new_context(self, *args, **kwargs)
 
               _bt.BrowserType.launch = _patched_launch
@@ -498,7 +531,7 @@ jobs:
 
           def _load_bundle_category(cat, timeout=4.0):
               import urllib.request as _req
-              headers = {"User-Agent": _CLEAN_UA}
+              headers = {"User-Agent": _get_clean_ua()}
               urls = (
                   f"https://raw.githubusercontent.com/hitokoto-osc/sentences-bundle/master/sentences/{cat}.json",
                   f"https://cdn.jsdelivr.net/gh/hitokoto-osc/sentences-bundle@latest/sentences/{cat}.json",
@@ -666,7 +699,7 @@ jobs:
                   print("[QuoteFetcher] Hitokoto d+k pool exhausted; disabling Hitokoto API and falling back to Iciba", flush=True)
 
               # Fallback P2: Filtered Hitokoto single API (ONLY when bundle & backup cache could not load)
-              headers = {"User-Agent": _CLEAN_UA}
+              headers = {"User-Agent": _get_clean_ua()}
               if not pool_exhausted:
                   for _ in range(4):
                       cat = "d" if rng.random() < 0.88 else "k"
@@ -761,7 +794,7 @@ jobs:
                           trigger_pattern = re.compile(r"\[(?:API|\u4e00\u8a00|\u91d1\u53e5|\u6bcf\u65e5\u4e00\u53e5)\]")
                           exact_matches = ("\u4e00\u8a00", "\u91d1\u53e5", "\u6bcf\u65e5\u4e00\u53e5", "API", "api", "[\u4e00\u8a00]", "[\u91d1\u53e5]", "[\u6bcf\u65e5\u4e00\u53e5]", "[API]")
                           if v_stripped in exact_matches or trigger_pattern.search(val):
-                              q, chosen_uuid, raw_quote_text = _fetch_quote()
+                              q, chosen_uuid, raw_quote_text = await asyncio.to_thread(_fetch_quote)
                               q = _clean_text(q)
                               if v_stripped in exact_matches:
                                   val = q
@@ -899,10 +932,10 @@ jobs:
               except ImportError:
                   pass
 
-              # 2. Patch DouyinChat._open_target_once: poll search results up to 5.0s instead of fixed 1.5s blind sleep
+              # 2. Patch DouyinChat: poll search results up to 5.0s & safely unlock CHAT_PANEL_MARKERS[3:] fallback
               try:
                   import app.douyin as _douyin
-                  from app.selectors import SEARCH_INPUTS
+                  from app.selectors import CHAT_PANEL_MARKERS, SEARCH_INPUTS
 
                   async def _patched_open_target_once(self, name):
                       search = await _douyin.first_visible(self.page, SEARCH_INPUTS, self.timeout_ms)
@@ -921,7 +954,52 @@ jobs:
                       await result.click(force=True)
                       await self._confirm_opened(name)
 
+                  async def _patched_chat_open_error(self, name):
+                      strict_title_selectors = (
+                          '[class*="RightPanelHeadertitle"]',
+                          '[class*="RightPanelHeaderTitle"]',
+                          '[class*="RightPanelHeader_title"]',
+                          '[class*="RightPanelHeader-title"]',
+                          '[class*="chatHeadertitle"]',
+                          '[class*="ChatHeaderTitle"]',
+                          '[class*="chatHeader_title"]',
+                          '[class*="ChatHeader-title"]',
+                      )
+                      broad_title_selectors = strict_title_selectors + (
+                          '[class*="name"]',
+                          '[class*="Name"]',
+                          '[class*="nickname"]',
+                          '[class*="Nickname"]',
+                      )
+                      for selector in CHAT_PANEL_MARKERS[:3]:
+                          headers = self.page.locator(selector)
+                          for index in range(await headers.count()):
+                              header = headers.nth(index)
+                              try:
+                                  if not await header.is_visible():
+                                      continue
+                              except Exception:
+                                  continue
+                              if await _douyin._visible_exact_or_group_text_in(header, broad_title_selectors, name):
+                                  return None
+                      for selector in CHAT_PANEL_MARKERS[3:]:
+                          panels = self.page.locator(selector)
+                          for index in range(await panels.count()):
+                              panel = panels.nth(index)
+                              try:
+                                  if not await panel.is_visible():
+                                      continue
+                              except Exception:
+                                  continue
+                              if await _douyin._visible_exact_or_group_text_in(panel, strict_title_selectors, name):
+                                  return None
+                      composer_visible = await self._composer_visible()
+                      return _douyin.PageOperationError(
+                          f"点击搜索结果后无法确认聊天已打开（输入框: {'有' if composer_visible else '无'}）"
+                      )
+
                   _douyin.DouyinChat._open_target_once = _patched_open_target_once
+                  _douyin.DouyinChat._chat_open_error = _patched_chat_open_error
               except ImportError:
                   pass
 
@@ -957,6 +1035,53 @@ jobs:
                   _metrics.Metrics.__post_init__ = _patched_post_init
                   _metrics.Metrics.record_message_time = _patched_rec_time
                   _metrics.Metrics.finalize = _patched_finalize
+              except ImportError:
+                  pass
+
+              # 4. Patch app.notifier: enforce alias redaction on DingTalk & generic Webhook notifications
+              try:
+                  import app.notifier as _notifier
+                  from app.models import TargetResult as _TargetResult
+                  from app.privacy import redact_text as _redact_text
+
+                  _orig_dingtalk = _notifier.send_dingtalk_notification
+                  _orig_webhook = _notifier.send_webhook_notification
+
+                  def _sanitize_results_for_notify(results):
+                      aliases = {
+                          r.target: r.target_alias
+                          for r in (results or [])
+                          if getattr(r, "target", None) and getattr(r, "target_alias", None)
+                      }
+                      out = []
+                      for r in (results or []):
+                          pub_target = getattr(r, "target_alias", None) or aliases.get(r.target, r.target)
+                          raw_err = getattr(r, "error", None)
+                          pub_err = _redact_text(raw_err, aliases) if raw_err else raw_err
+                          out.append(_TargetResult(
+                              target=pub_target,
+                              status=r.status,
+                              sent=r.sent,
+                              error=pub_err,
+                              target_alias=getattr(r, "target_alias", None),
+                          ))
+                      return out
+
+                  async def _patched_send_dingtalk(webhook, secret, task_id, dry_run, results, screenshots, *args, **kwargs):
+                      return await _orig_dingtalk(
+                          webhook, secret, task_id, dry_run, _sanitize_results_for_notify(results), screenshots, *args, **kwargs
+                      )
+
+                  async def _patched_send_webhook(webhook_url, task_id, dry_run, results, screenshots, *args, **kwargs):
+                      return await _orig_webhook(
+                          webhook_url, task_id, dry_run, _sanitize_results_for_notify(results), screenshots, *args, **kwargs
+                      )
+
+                  _notifier.send_dingtalk_notification = _patched_send_dingtalk
+                  _notifier.send_webhook_notification = _patched_send_webhook
+                  if "app.main" in sys.modules:
+                      sys.modules["app.main"].send_dingtalk_notification = _patched_send_dingtalk
+                      sys.modules["app.main"].send_webhook_notification = _patched_send_webhook
               except ImportError:
                   pass
 
@@ -1162,7 +1287,7 @@ jobs:
 
       - name: Upload encrypted diagnostics
         if: failure()
-        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: douyin-encrypted-diagnostics-${{ github.run_id }}
           path: /tmp/encrypted_out/diagnostics.7z
