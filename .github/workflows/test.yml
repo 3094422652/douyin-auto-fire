@@ -66,6 +66,10 @@ jobs:
 
           send_yml = yaml.safe_load(Path(".github/workflows/send.yml").read_text(encoding="utf-8"))
           assert send_yml["permissions"] == {}
+          on_cfg = send_yml.get("on") if "on" in send_yml else send_yml.get(True)
+          assert "schedule" not in on_cfg, "Built-in GitHub schedule must be removed (managed by Cloudflare Worker)"
+          wd_inputs = on_cfg["workflow_dispatch"]["inputs"]
+          assert "dry_run" in wd_inputs and "skip_jitter" in wd_inputs
           job_env = send_yml["jobs"]["send"].get("env") or {}
           for secret_key in ("DOUYIN_COOKIE", "DOUYIN_CONFIG", "DINGTALK_WEBHOOK", "DINGTALK_SECRET", "WEBHOOK_URL"):
               assert secret_key not in job_env, f"{secret_key} must be step-scoped, not job-scoped!"

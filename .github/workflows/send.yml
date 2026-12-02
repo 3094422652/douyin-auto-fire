@@ -7,8 +7,10 @@ on:
         description: Only verify login and friends without sending
         type: boolean
         default: false
-  schedule:
-    - cron: "17 21 * * *"
+      skip_jitter:
+        description: Skip 0-180s random delay (for urgent manual send)
+        type: boolean
+        default: false
 
 # 顶层权限显式置空（最小权限原则，防 GITHUB_TOKEN 默认写权限滥用）
 permissions: {}
@@ -1100,12 +1102,14 @@ jobs:
           fi
           echo "sitecustomize.py 零侵入代理与拟人化钩子注入完成！"
 
-      - name: Randomized execution jitter (05:17 - 05:18)
-        if: github.event_name == 'schedule'
+      - name: Randomized execution jitter (0 - 180s)
+        if: >-
+          !(inputs.dry_run == true || inputs.dry_run == 'true') &&
+          !(inputs.skip_jitter == true || inputs.skip_jitter == 'true')
         shell: bash
         run: |
-          # 仅在每天定时触发时执行，随机等待 0 ~ 60 秒（在 05:17 到 05:18 之间随机拟人化执行）
-          JITTER_SEC=$(( RANDOM % 61 ))
+          # 正式发送（非 dry_run 且未勾选 skip_jitter）时随机等待 0 ~ 180 秒，消除外部整分触发指纹
+          JITTER_SEC=$(( RANDOM % 181 ))
           echo "拟人化随机延时防风控：本次任务随机延后 ${JITTER_SEC} 秒后启动浏览器..."
           sleep "$JITTER_SEC"
 
