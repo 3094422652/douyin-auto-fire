@@ -328,6 +328,59 @@ jobs:
           _CURRENT_METRICS_ID = None
           _SEND_DEPTH = 0
 
+          _IM_MODAL_SELECTORS = (
+              "#pc-im-popup-container .semi-modal-wrap",
+              ".semi-modal-wrap",
+              '#pc-im-popup-container [role="dialog"]',
+          )
+
+          async def _click_modal_exact_action(modal, label_text):
+              candidates = ()
+              if hasattr(modal, "get_by_role"):
+                  candidates += (modal.get_by_role("button", name=label_text, exact=True),)
+              if hasattr(modal, "get_by_text"):
+                  candidates += (modal.get_by_text(label_text, exact=True),)
+              for cand in candidates:
+                  try:
+                      cnt = await cand.count()
+                      for idx in range(cnt - 1, -1, -1):
+                          node = cand.nth(idx)
+                          if await node.is_visible():
+                              await node.click(force=True)
+                              return True
+                  except Exception:
+                      continue
+              return False
+
+          async def _dismiss_im_modals(page):
+              dismissed = False
+              for sel in _IM_MODAL_SELECTORS:
+                  try:
+                      modals = page.locator(sel)
+                      cnt = await modals.count()
+                      for idx in range(cnt):
+                          modal = modals.nth(idx)
+                          if not await modal.is_visible():
+                              continue
+                          if await _click_modal_exact_action(modal, "\u53d6\u6d88"):
+                              print("[HumanizeHook] Clicked '\u53d6\u6d88' to dismiss IM modal", flush=True)
+                              dismissed = True
+                              await page.wait_for_timeout(350)
+                              continue
+                          close_btn = modal.locator(".semi-modal-close, [aria-label='close'], [aria-label='\u5173\u95ed']").first
+                          if await close_btn.count() and await close_btn.is_visible():
+                              await close_btn.click(force=True)
+                              dismissed = True
+                              await page.wait_for_timeout(350)
+                  except Exception:
+                      continue
+              if dismissed:
+                  try:
+                      await page.keyboard.press("Escape")
+                  except Exception:
+                      pass
+              return dismissed
+
           def _install_playwright_proxy_hook():
               raw_env_proxy = os.environ.get("LOCAL_XRAY_PROXY", "").strip()
               proxy_url = raw_env_proxy or "socks5://127.0.0.1:10808"
@@ -784,7 +837,33 @@ jobs:
                   return
 
               _orig_send_message = _sender.send_message
+              _orig_click_retry = _sender._click_retry_on_latest_failed_message
               _logger = logging.getLogger("douyin_sender")
+
+              async def _patched_click_retry_on_latest_failed_message(page):
+                  clicked_icon = await _orig_click_retry(page)
+                  if not clicked_icon:
+                      return False
+                  # Douyin Web IM pops up a confirmation dialog: "重发该消息" ("取消" | "重发")
+                  for _ in range(12):
+                      await page.wait_for_timeout(150)
+                      for sel in _IM_MODAL_SELECTORS:
+                          try:
+                              modal = page.locator(sel).first
+                              if await modal.count() and await modal.is_visible():
+                                  if await _click_modal_exact_action(modal, "\u91cd\u53d1"):
+                                      print("[HumanizeHook] Confirmed '\u91cd\u53d1' in resend dialog", flush=True)
+                                      await page.wait_for_timeout(300)
+                                      return True
+                          except Exception:
+                              continue
+                      latest = page.locator(_sender.LATEST_OUTGOING_MESSAGE).first
+                      try:
+                          if not await _sender._marker_visible(latest, _sender.SEND_FAILURE_MARKERS):
+                              return True
+                      except Exception:
+                          pass
+                  return True
 
               async def _patched_send_message(page, chat, message, stickers):
                   global _SEND_DEPTH
@@ -886,21 +965,27 @@ jobs:
                       if "\u9875\u9762\u63d0\u793a\u53ef\u4ee5\u91cd\u8bd5" in str(exc):
                           print("[HumanizeHook] Detected red exclamation mark, attempting click retry...", flush=True)
                           await page.wait_for_timeout(1500)
-                          if await _sender._click_retry_on_latest_failed_message(page):
-                              latest = page.locator(_sender.LATEST_OUTGOING_MESSAGE).first
-                              for _ in range(4):
-                                  await page.wait_for_timeout(300)
-                                  if not await _sender._marker_visible(latest, _sender.SEND_FAILURE_MARKERS):
-                                      break
-                              await _sender._await_send_terminal_state(page, latest, "\u6587\u5b57")
-                              print("[HumanizeHook] Retry click succeeded!", flush=True)
-                              if pending_info:
-                                  _record_confirmed_quote(pending_info[0], pending_info[1])
-                              return
+                          try:
+                              if await _sender._click_retry_on_latest_failed_message(page):
+                                  latest = page.locator(_sender.LATEST_OUTGOING_MESSAGE).first
+                                  for _ in range(6):
+                                      await page.wait_for_timeout(300)
+                                      if not await _sender._marker_visible(latest, _sender.SEND_FAILURE_MARKERS):
+                                          break
+                                  await _sender._await_send_terminal_state(page, latest, "\u6587\u5b57")
+                                  print("[HumanizeHook] Retry click succeeded!", flush=True)
+                                  if pending_info:
+                                      _record_confirmed_quote(pending_info[0], pending_info[1])
+                                  return
+                          except Exception:
+                              await _dismiss_im_modals(page)
+                              raise
+                          await _dismiss_im_modals(page)
                       raise
 
               _sender.send_message = _patched_send_message
               _sender.send_text = _patched_send_text
+              _sender._click_retry_on_latest_failed_message = _patched_click_retry_on_latest_failed_message
               if "app.main" in sys.modules:
                   sys.modules["app.main"].send_message = _patched_send_message
               print("[HumanizeHook] Mounted humanized sender hook successfully", flush=True)
@@ -940,6 +1025,7 @@ jobs:
                   from app.selectors import CHAT_PANEL_MARKERS, SEARCH_INPUTS
 
                   async def _patched_open_target_once(self, name):
+                      await _dismiss_im_modals(self.page)
                       search = await _douyin.first_visible(self.page, SEARCH_INPUTS, self.timeout_ms)
                       await search.click()
                       await search.fill("")

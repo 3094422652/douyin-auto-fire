@@ -136,6 +136,7 @@ jobs:
                       assert app.main.send_message is app.sender.send_message, "P0 regression: app.main.send_message is unpatched!"
                       assert app.sender.send_message.__name__ == "_patched_send_message"
                       assert app.sender.send_text.__name__ == "_patched_send_text"
+                      assert app.sender._click_retry_on_latest_failed_message.__name__ == "_patched_click_retry_on_latest_failed_message"
                       assert app.main.send_dingtalk_notification is app.notifier.send_dingtalk_notification
                       assert app.main.send_webhook_notification is app.notifier.send_webhook_notification
                       assert DouyinChat._chat_open_error.__name__ == "_patched_chat_open_error"
