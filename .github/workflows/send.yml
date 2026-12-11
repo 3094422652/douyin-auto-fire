@@ -232,8 +232,9 @@ jobs:
           import random
           import re
           import subprocess
+          import urllib.parse
           import weakref
-          from datetime import datetime
+          from datetime import datetime, timedelta, timezone
           from pathlib import Path
 
           try:
@@ -333,6 +334,181 @@ jobs:
               ".semi-modal-wrap",
               '#pc-im-popup-container [role="dialog"]',
           )
+
+          # Exclude localStorage-bound private-key signing cookies (keep device/trust cookies)
+          _TICKET_GUARD_PREFIXES = (
+              "bd_ticket_guard",
+              "_bd_ticket_crypt",
+              "bd-ticket-guard",
+              "bd_ticket_guide",
+          )
+          _COOKIE_SERVER_TTL_DAYS = 30
+          _COOKIE_WARN_DAY_THRESHOLD = 26
+          _CHECKED_COOKIE_FINGERPRINTS = set()
+
+          def _bjt_tz():
+              if ZoneInfo is not None:
+                  try:
+                      return ZoneInfo("Asia/Shanghai")
+                  except Exception:
+                      pass
+              return timezone(timedelta(hours=8))
+
+          def _extract_cookie_issue_ts(cookies, now_ts=None):
+              if not isinstance(cookies, list):
+                  return None
+              ref_now = float(now_ts if now_ts is not None else time.time())
+              for item in cookies:
+                  if not isinstance(item, dict) or item.get("name") != "sid_guard":
+                      continue
+                  raw_val = item.get("value")
+                  if not isinstance(raw_val, str) or not raw_val:
+                      continue
+                  parts = urllib.parse.unquote(raw_val).split("|")
+                  if len(parts) >= 2 and parts[1].strip().isdigit():
+                      ts = int(parts[1].strip())
+                      if 1_600_000_000 < ts <= ref_now + 86400:
+                          return float(ts)
+              for item in cookies:
+                  if not isinstance(item, dict) or item.get("name") not in ("sessionid", "sid_tt"):
+                      continue
+                  if item.get("session") is True:
+                      continue
+                  exp = item.get("expires", item.get("expirationDate"))
+                  if not isinstance(exp, bool) and isinstance(exp, (int, float)) and exp > 1_600_000_000:
+                      est_issue = float(exp) - 60.0 * 86400.0
+                      if 1_600_000_000 < est_issue <= ref_now + 86400:
+                          return est_issue
+              return None
+
+          def _check_cookie_expiry(cookies, now_ts=None, summary_path=None):
+              ref_now = float(now_ts if now_ts is not None else time.time())
+              issue_ts = _extract_cookie_issue_ts(cookies, now_ts=ref_now)
+              if issue_ts is None:
+                  return None
+              fp_key = hashlib.sha256(f"{int(issue_ts)}:{len(cookies)}".encode("utf-8")).hexdigest()[:12]
+              if now_ts is None and fp_key in _CHECKED_COOKIE_FINGERPRINTS:
+                  return None
+              if now_ts is None:
+                  _CHECKED_COOKIE_FINGERPRINTS.add(fp_key)
+
+              tz = _bjt_tz()
+              issue_dt = datetime.fromtimestamp(issue_ts, tz)
+              now_dt = datetime.fromtimestamp(ref_now, tz)
+              expiry_dt = issue_dt + timedelta(days=_COOKIE_SERVER_TTL_DAYS)
+              day_num = max(1, (now_dt.date() - issue_dt.date()).days + 1)
+              age_days = max(0.0, (ref_now - issue_ts) / 86400.0)
+              remaining_days = (expiry_dt.timestamp() - ref_now) / 86400.0
+              issue_str = issue_dt.strftime("%Y-%m-%d %H:%M")
+              expiry_str = expiry_dt.strftime("%Y-%m-%d %H:%M")
+              should_warn = bool(day_num >= _COOKIE_WARN_DAY_THRESHOLD or remaining_days <= 5.0)
+
+              if should_warn:
+                  if remaining_days <= 0:
+                      title = "DOUYIN_COOKIE 已达30天预计有效期"
+                      warn_msg = (
+                          f"当前为第 {day_num} 天（签发于 {issue_str}，按服务端 30 天有效期推算已于 {expiry_str} 到期），"
+                          f"若登录失效请立即更换 DOUYIN_COOKIE。"
+                      )
+                      summary_line = (
+                          f"- ⚠️ **Cookie 有效期预警**：当前第 **{day_num}** 天（已用 `{age_days:.1f}` 天，签发于 `{issue_str}`），"
+                          f"预计到期时间 **`{expiry_str}`**（已到期），请立即更新 `DOUYIN_COOKIE`。\n"
+                      )
+                  else:
+                      title = "DOUYIN_COOKIE 即将到期"
+                      warn_msg = (
+                          f"当前为第 {day_num} 天（签发于 {issue_str}），预计将于 {expiry_str} 到期"
+                          f"（约剩 {remaining_days:.1f} 天），请及时更换 DOUYIN_COOKIE。"
+                      )
+                      summary_line = (
+                          f"- ⚠️ **Cookie 有效期预警**：当前第 **{day_num}** 天（已用 `{age_days:.1f}` 天，签发于 `{issue_str}`），"
+                          f"预计 **`{expiry_str}`** 到期（约剩 **{remaining_days:.1f} 天**），请及时更新 `DOUYIN_COOKIE`。\n"
+                      )
+                  print(f"::warning title={title}::{warn_msg}", flush=True)
+                  target_summary = summary_path if summary_path is not None else os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+                  if target_summary:
+                      try:
+                          with open(target_summary, "a", encoding="utf-8") as sf:
+                              sf.write(summary_line)
+                      except OSError:
+                          pass
+              else:
+                  print(
+                      f"[CookieCheck] Cookie 状态正常：第 {day_num} 天（签发于 {issue_str}，预计 {expiry_str} 到期，约剩 {remaining_days:.1f} 天）",
+                      flush=True,
+                  )
+              return {
+                  "day_num": day_num,
+                  "age_days": age_days,
+                  "remaining_days": remaining_days,
+                  "issue_str": issue_str,
+                  "expiry_str": expiry_str,
+                  "warned": should_warn,
+              }
+
+          def _patched_normalize_same_site(value):
+              if value is None:
+                  return "Lax"
+              norm = str(value).strip().lower()
+              if norm in ("", "unspecified", "lax"):
+                  return "Lax"
+              if norm == "strict":
+                  return "Strict"
+              if norm in ("none", "no_restriction"):
+                  return "None"
+              return "Lax"
+
+          def _normalize_cookies_safe(cookies, config_error_cls=ValueError, now_ts=None):
+              ref_now = float(now_ts if now_ts is not None else time.time())
+              _check_cookie_expiry(cookies, now_ts=now_ts)
+              normalized = []
+              dropped_expired = 0
+              for index, cookie in enumerate(cookies):
+                  if not isinstance(cookie, dict):
+                      raise config_error_cls(f"DOUYIN_COOKIE[{index}] 必须是对象")
+                  name = cookie.get("name")
+                  value = cookie.get("value")
+                  domain = cookie.get("domain")
+                  if name == "":
+                      continue
+                  if not isinstance(name, str) or not isinstance(value, str):
+                      raise config_error_cls(f"DOUYIN_COOKIE[{index}] 缺少有效的 name 或 value")
+                  if not isinstance(domain, str) or not domain:
+                      raise config_error_cls(f"DOUYIN_COOKIE[{index}] 缺少有效的 domain")
+                  if name.startswith(_TICKET_GUARD_PREFIXES):
+                      continue
+                  expires = cookie.get("expires", cookie.get("expirationDate", -1))
+                  if cookie.get("session") is True:
+                      expires = -1
+                  if isinstance(expires, bool) or not isinstance(expires, (int, float)):
+                      expires = -1
+                  if 0 < expires <= ref_now:
+                      dropped_expired += 1
+                      continue
+                  if expires <= 0:
+                      expires = -1
+                  secure = bool(cookie.get("secure", False))
+                  same_site = _patched_normalize_same_site(cookie.get("sameSite"))
+                  if same_site == "None" and not secure:
+                      same_site = "Lax"
+                  norm_domain = domain.lstrip(".") if cookie.get("hostOnly") is True else domain
+                  if not norm_domain:
+                      raise config_error_cls(f"DOUYIN_COOKIE[{index}] 缺少有效的 domain")
+                  normalized.append({
+                      "name": name,
+                      "value": value,
+                      "domain": norm_domain,
+                      "path": cookie.get("path") if isinstance(cookie.get("path"), str) else "/",
+                      "expires": expires,
+                      "httpOnly": bool(cookie.get("httpOnly", False)),
+                      "secure": secure,
+                      "sameSite": same_site,
+                  })
+              if not normalized:
+                  if dropped_expired > 0:
+                      raise config_error_cls("DOUYIN_COOKIE 中的有效 Cookie 均已过期，请重新导出更新")
+                  raise config_error_cls("DOUYIN_COOKIE 没有有效 Cookie")
+              return normalized
 
           async def _click_modal_exact_action(modal, label_text):
               candidates = ()
@@ -444,27 +620,6 @@ jobs:
               _bt.BrowserType.launch = _patched_launch
               _bt.BrowserType.launch_persistent_context = _patched_launch_persistent
               _br.Browser.new_context = _patched_new_context
-
-              try:
-                  import app.browser as _app_browser
-
-                  async def _patched_first_visible_selector(page, selectors, timeout_ms):
-                      if not selectors:
-                          return None
-                      rounds = 3 if timeout_ms >= 3000 else 1
-                      step_ms = max(250, timeout_ms // (rounds * len(selectors)))
-                      for _ in range(rounds):
-                          for selector in selectors:
-                              try:
-                                  await page.locator(selector).first.wait_for(state="visible", timeout=step_ms)
-                                  return selector
-                              except Exception:
-                                  continue
-                      return None
-
-                  _app_browser._first_visible_selector = _patched_first_visible_selector
-              except ImportError:
-                  pass
 
           def _strip_paired(text, pairs):
               changed = True
@@ -991,6 +1146,34 @@ jobs:
               print("[HumanizeHook] Mounted humanized sender hook successfully", flush=True)
 
           def _install_app_patches():
+              # 0. Patch app.browser: round-robin selector polling, SameSite=null -> Lax restoration, signing-set filter & Day-26 expiry check
+              try:
+                  import app.browser as _app_browser
+                  from app.config import ConfigError as _AppConfigError
+
+                  async def _patched_first_visible_selector(page, selectors, timeout_ms):
+                      if not selectors:
+                          return None
+                      rounds = 3 if timeout_ms >= 3000 else 1
+                      step_ms = max(250, timeout_ms // (rounds * len(selectors)))
+                      for _ in range(rounds):
+                          for selector in selectors:
+                              try:
+                                  await page.locator(selector).first.wait_for(state="visible", timeout=step_ms)
+                                  return selector
+                              except Exception:
+                                  continue
+                      return None
+
+                  def _patched_app_normalize_cookies(cookies):
+                      return _normalize_cookies_safe(cookies, config_error_cls=_AppConfigError)
+
+                  _app_browser._first_visible_selector = _patched_first_visible_selector
+                  _app_browser._normalize_same_site = _patched_normalize_same_site
+                  _app_browser._normalize_cookies = _patched_app_normalize_cookies
+              except ImportError:
+                  pass
+
               # 1. Patch app.errors.classify_error: preserve AUTH/RATE_LIMIT/ConfigError priority, then retry slow DOM renders
               try:
                   import app.errors as _errors
