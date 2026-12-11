@@ -156,6 +156,8 @@ jobs:
                           {"name": "UIFID", "value": "uifid_cross", "domain": ".douyin.com", "expirationDate": base_ts + 300 * 86400, "httpOnly": False, "secure": True, "sameSite": "no_restriction"},
                           {"name": "bd_ticket_guard_ticket", "value": "drop_me", "domain": ".douyin.com", "expirationDate": base_ts + 60 * 86400, "secure": False, "sameSite": None},
                           {"name": "_bd_ticket_crypt_cookie", "value": "drop_me2", "domain": ".douyin.com", "expirationDate": base_ts + 60 * 86400, "secure": False, "sameSite": None},
+                          {"name": "__security_mc_1_s_sdk_sign_data_key_web_protect", "value": "drop_me3", "domain": ".douyin.com", "expirationDate": base_ts + 60 * 86400, "secure": False, "sameSite": None},
+                          {"name": "__security_server_data_status", "value": "1", "domain": ".douyin.com", "expirationDate": base_ts + 4 * 86400, "secure": False, "sameSite": None},
                           {"name": "x_tt_token", "value": "stale_10m", "domain": ".douyin.com", "expirationDate": base_ts + 600, "httpOnly": True, "secure": True, "sameSite": "no_restriction"},
                       ]
                       norm_c = sc._normalize_cookies_safe(sample_cookies, config_error_cls=ConfigError, now_ts=base_ts + 3600)
